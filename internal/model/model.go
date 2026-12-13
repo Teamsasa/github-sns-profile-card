@@ -74,7 +74,7 @@ type PlatformUserInfo struct {
 	Reputation     int    // StackOverflow用のフィールド
 	AnswerCount    int    // StackOverflow用のフィールド
 	QuestionCount  int    // StackOverflow用のフィールド
-	Ranking        int    // AtCoder用のフィールド
+	Ranking        int    // AtCoderの順位。取得できない場合は0
 	Rating         int    // AtCoder用のフィールド
 	RatedMatches   int    // AtCoder用のフィールド
 	CustomURL      string // Youtube用のフィールド
