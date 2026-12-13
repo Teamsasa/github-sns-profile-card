@@ -1,77 +1,110 @@
 package usecase
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
-	"regexp"
-	"strconv"
+	"net/url"
 	"strings"
-
-	"github.com/PuerkitoBio/goquery"
+	"time"
 
 	"profile/internal/model"
 )
 
-var atCoderRankPattern = regexp.MustCompile(`^([0-9]+)(?:st|nd|rd|th|位)?(?:\s+\((?:Top|上位)\s+[0-9]+(?:\.[0-9]+)?%\))?$`)
+const atCoderURL = "https://atcoder.jp"
+
+var atCoderClient = &http.Client{Timeout: 5 * time.Second}
+
+type atCoderHistoryEntry struct {
+	ContestScreenName string
+	IsRated           bool
+	NewRating         *int
+	EndTime           time.Time
+}
 
 // AtCoderのユーザーデータを取得する関数
 func FetchAtCoderData(username string) (*model.PlatformUserInfo, error) {
-	resp, err := http.Get(fmt.Sprintf("https://atcoder.jp/users/%s", username)) // 仮のURL
+	return fetchAtCoderData(atCoderClient, username)
+}
+
+func fetchAtCoderData(client *http.Client, username string) (*model.PlatformUserInfo, error) {
+	historyURL := atCoderURL + "/users/" + url.PathEscape(username) + "/history/json?contestType=algo"
+	user, latestContest, err := fetchAtCoderRating(client, historyURL)
 	if err != nil {
 		return nil, err
+	}
+
+	if contestID := strings.TrimSuffix(latestContest, ".contest.atcoder.jp"); contestID != "" {
+		user.Ranking = fetchAtCoderRank(client, contestID, username)
+	}
+	return user, nil
+}
+
+func fetchAtCoderRating(client *http.Client, historyURL string) (*model.PlatformUserInfo, string, error) {
+	resp, err := client.Get(historyURL)
+	if err != nil {
+		return nil, "", fmt.Errorf("fetch AtCoder rating history: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("failed to fetch data")
+		return nil, "", fmt.Errorf("fetch AtCoder rating history: HTTP %d", resp.StatusCode)
 	}
 
-	user, err := parseAtCoderHTML(resp)
-
-	if err != nil {
-		return nil, err
+	var history []atCoderHistoryEntry
+	if err := json.NewDecoder(resp.Body).Decode(&history); err != nil {
+		return nil, "", fmt.Errorf("decode AtCoder rating history: %w", err)
 	}
 
-	return &model.PlatformUserInfo{
-		Ranking:      user.Ranking,
-		Rating:       user.Rating,
-		RatedMatches: user.RatedMatches,
-	}, nil
+	var latestRated atCoderHistoryEntry
+	user := &model.PlatformUserInfo{}
+	for _, result := range history {
+		if !result.IsRated {
+			continue
+		}
+		if result.NewRating == nil || result.EndTime.IsZero() {
+			return nil, "", fmt.Errorf("AtCoder rating history contains an incomplete rated result")
+		}
+		user.RatedMatches++
+		if !result.EndTime.Before(latestRated.EndTime) {
+			latestRated = result
+		}
+	}
+	if user.RatedMatches == 0 {
+		return nil, "", fmt.Errorf("AtCoder rating history has no rated contests")
+	}
+	user.Rating = *latestRated.NewRating
+	return user, latestRated.ContestScreenName, nil
 }
 
-func parseAtCoderHTML(resp *http.Response) (*model.PlatformUserInfo, error) {
-	doc, err := goquery.NewDocumentFromReader(resp.Body)
+// Contest results include a participant's AtCoderRank alongside their contest Place.
+// AtCoderRank is optional for the card because inactive users have no public rank.
+func fetchAtCoderRank(client *http.Client, contestID, username string) int {
+	resultsURL := atCoderURL + "/contests/" + url.PathEscape(contestID) + "/results/json"
+	resp, err := client.Get(resultsURL)
 	if err != nil {
-		return nil, err
+		return 0
 	}
-	rankingStr := doc.Find("div.row div.col-md-9 table tr").Eq(0).Find("td").Text()
-	ratingStr := doc.Find("div.row div.col-md-9 table tr").Eq(1).Find("span").Text()
-	ratedMatchesStr := doc.Find("div.row div.col-md-9 table tr").Eq(3).Find("td").Text()
-
-	if rankingStr == "" || ratingStr == "" || ratedMatchesStr == "" {
-		return nil, fmt.Errorf("failed to parse data")
-	}
-
-	// The rank may include an ordinal suffix and a Top percentile annotation.
-	rankMatch := atCoderRankPattern.FindStringSubmatch(strings.TrimSpace(rankingStr))
-	if rankMatch == nil {
-		return nil, fmt.Errorf("invalid AtCoder rank: %q", rankingStr)
-	}
-	ranking, err := strconv.Atoi(rankMatch[1])
-	if err != nil {
-		return nil, err
-	}
-	rating, err := strconv.Atoi(ratingStr)
-	if err != nil {
-		return nil, err
-	}
-	ratedMatches, err := strconv.Atoi(ratedMatchesStr)
-	if err != nil {
-		return nil, err
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0
 	}
 
-	return &model.PlatformUserInfo{
-		Ranking:      ranking,
-		Rating:       rating,
-		RatedMatches: ratedMatches,
-	}, nil
+	decoder := json.NewDecoder(resp.Body)
+	token, err := decoder.Token()
+	if err != nil || token != json.Delim('[') {
+		return 0
+	}
+	for decoder.More() {
+		var result struct {
+			UserScreenName string
+			AtCoderRank    int
+		}
+		if err := decoder.Decode(&result); err != nil {
+			return 0
+		}
+		if strings.EqualFold(result.UserScreenName, username) {
+			return max(0, result.AtCoderRank)
+		}
+	}
+	return 0
 }
